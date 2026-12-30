@@ -69,30 +69,187 @@
   }
 
   /* ============================================================
-     3. GITHUB CONTRIBUTION HEATMAP MATRIX
+     3. GITHUB CONTRIBUTION HEATMAP MATRIX (LIVE SYNC: sagitpr)
      ============================================================ */
-  function initGithubHeatmap() {
+  async function initGithubHeatmap() {
     const grid = $('#github-heatmap-grid');
     if (!grid) return;
 
-    grid.innerHTML = '';
-    for (let c = 0; c < 52; c++) {
-      const col = document.createElement('div');
-      col.className = 'gh-heatmap-col';
+    const GITHUB_USER = 'sagitpr';
+    const CACHE_KEY = 'sagit.github.sync.v1';
+    const CACHE_TTL = 20 * 60 * 1000; // 20 minutes lightweight cache
 
-      for (let r = 0; r < 7; r++) {
-        const cell = document.createElement('div');
-        const rand = Math.random();
-        let lvl = 0;
-        if (rand > 0.85) lvl = 4;
-        else if (rand > 0.65) lvl = 3;
-        else if (rand > 0.42) lvl = 2;
-        else if (rand > 0.22) lvl = 1;
+    const totalEl = $('#gh-total-contributions');
+    const reposEl = $('#gh-public-repos');
+    const langEl = $('#gh-primary-lang');
+    const yearEl = $('#gh-commits-year');
+    const monthsEl = $('#gh-heatmap-months');
 
-        cell.className = `gh-cell lvl-${lvl}`;
-        col.appendChild(cell);
+    const renderGridFromContributions = (contributions) => {
+      grid.innerHTML = '';
+      if (!Array.isArray(contributions) || contributions.length === 0) {
+        // Minimal empty fallback grid
+        for (let c = 0; c < 52; c++) {
+          const col = document.createElement('div');
+          col.className = 'gh-heatmap-col';
+          for (let r = 0; r < 7; r++) {
+            const cell = document.createElement('div');
+            cell.className = 'gh-cell lvl-0';
+            col.appendChild(cell);
+          }
+          grid.appendChild(col);
+        }
+        return;
       }
-      grid.appendChild(col);
+
+      // Group daily entries into Sunday-to-Saturday weeks (max 53 columns, keep last 52)
+      const weeks = [];
+      let currentWeek = [];
+      contributions.forEach((entry, idx) => {
+        const dayOfWeek = new Date(entry.date + 'T00:00:00Z').getUTCDay();
+        if (idx === 0 && dayOfWeek > 0) {
+          for (let pad = 0; pad < dayOfWeek; pad++) {
+            currentWeek.push(null);
+          }
+        }
+        currentWeek.push(entry);
+        if (currentWeek.length === 7) {
+          weeks.push(currentWeek);
+          currentWeek = [];
+        }
+      });
+      if (currentWeek.length > 0) {
+        while (currentWeek.length < 7) currentWeek.push(null);
+        weeks.push(currentWeek);
+      }
+
+      const displayWeeks = weeks.slice(-52);
+      const frag = document.createDocumentFragment();
+
+      displayWeeks.forEach((week) => {
+        const col = document.createElement('div');
+        col.className = 'gh-heatmap-col';
+        week.forEach((day) => {
+          const cell = document.createElement('div');
+          if (!day) {
+            cell.className = 'gh-cell lvl-0';
+            cell.style.opacity = '0.25';
+          } else {
+            const lvl = Math.max(0, Math.min(4, Number(day.level) || 0));
+            cell.className = `gh-cell lvl-${lvl}`;
+            const label = day.count === 1 ? '1 contribution' : `${day.count} contributions`;
+            cell.title = `${day.date}: ${label}`;
+          }
+          col.appendChild(cell);
+        });
+        frag.appendChild(col);
+      });
+
+      grid.appendChild(frag);
+
+      // Align month legend dynamically to the actual 12-month span
+      if (monthsEl && displayWeeks.length > 0) {
+        const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const firstValid = displayWeeks[0].find(Boolean);
+        if (firstValid) {
+          const startMonth = new Date(firstValid.date + 'T00:00:00Z').getUTCMonth();
+          monthsEl.innerHTML = Array.from({ length: 12 }, (_, i) => {
+            return `<span>${monthNames[(startMonth + i) % 12]}</span>`;
+          }).join('');
+        }
+      }
+    };
+
+    const applyStats = (data) => {
+      if (!data) return;
+      renderGridFromContributions(data.contributions);
+
+      if (totalEl && typeof data.totalLastYear === 'number') {
+        totalEl.textContent = data.totalLastYear.toLocaleString('en-US');
+      }
+      if (reposEl && typeof data.publicRepos === 'number') {
+        reposEl.textContent = String(data.publicRepos);
+      }
+      if (langEl && data.primaryLang) {
+        langEl.textContent = data.primaryLang;
+      }
+      if (yearEl && typeof data.totalThisYear === 'number') {
+        yearEl.textContent = data.totalThisYear.toLocaleString('en-US');
+      }
+    };
+
+    // 1. Read cache first for instant zero-latency render
+    let cached = null;
+    try {
+      cached = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+      if (cached && cached.data) {
+        applyStats(cached.data);
+        if (Date.now() - cached.ts < CACHE_TTL) {
+          return;
+        }
+      }
+    } catch {
+      cached = null;
+    }
+
+    // 2. Fetch live data in parallel with a 6s timeout
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+
+    try {
+      const [contribRes, userRes, reposRes] = await Promise.all([
+        fetch(`https://github-contributions-api.jogruber.de/v4/${GITHUB_USER}?y=last`, { signal: controller.signal }),
+        fetch(`https://api.github.com/users/${GITHUB_USER}`, { signal: controller.signal }),
+        fetch(`https://api.github.com/users/${GITHUB_USER}/repos?per_page=100&sort=updated`, { signal: controller.signal }),
+      ]);
+      clearTimeout(timer);
+
+      const contribJson = contribRes.ok ? await contribRes.json() : null;
+      const userJson = userRes.ok ? await userRes.json() : null;
+      const reposJson = reposRes.ok ? await reposRes.json() : null;
+
+      const contributions = contribJson && Array.isArray(contribJson.contributions) ? contribJson.contributions : [];
+      const currentYearPrefix = String(new Date().getFullYear());
+      const totalThisYear = contributions
+        .filter((d) => d.date && d.date.startsWith(currentYearPrefix))
+        .reduce((sum, d) => sum + (Number(d.count) || 0), 0);
+
+      let primaryLang = 'Python / TypeScript';
+      if (Array.isArray(reposJson) && reposJson.length > 0) {
+        const counts = {};
+        reposJson.forEach((repo) => {
+          if (repo.language) {
+            counts[repo.language] = (counts[repo.language] || 0) + 1;
+          }
+        });
+        const topLangs = Object.entries(counts)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 2)
+          .map(([lang]) => lang);
+        if (topLangs.length > 0) {
+          primaryLang = topLangs.join(' / ');
+        }
+      }
+
+      const freshData = {
+        contributions,
+        totalLastYear: contribJson && contribJson.total ? contribJson.total.lastYear : undefined,
+        totalThisYear: contributions.length > 0 ? totalThisYear : undefined,
+        publicRepos: userJson && typeof userJson.public_repos === 'number' ? userJson.public_repos : undefined,
+        primaryLang,
+      };
+
+      applyStats(freshData);
+      try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: freshData }));
+      } catch {
+        // Ignore storage quota errors
+      }
+    } catch {
+      clearTimeout(timer);
+      if (!cached) {
+        renderGridFromContributions([]);
+      }
     }
   }
 
